@@ -20,14 +20,14 @@ workbooks.
 
 ### Load one or more measurements
 
-![Load data panel with multiple Excel measurement blocks selected](docs/images/ROS_example1.png)
+<kbd><img src="docs/images/ROS_example1.png" alt="Load data panel with multiple Excel measurement blocks selected"></kbd>
 
 *Excel workbooks placed beside `app.py` are loaded automatically. Additional
 workbooks can be dragged into the application.*
 
 ### Create and manage treatment groups
 
-![96-well plate editor with an A-F replicate preset and editable treatment list](docs/images/ROS_example2.png)
+<kbd><img src="docs/images/ROS_example2.png" alt="96-well plate editor with an A-F replicate preset and editable treatment list"></kbd>
 
 *This example creates one treatment per plate column with rows A-F as six
 technical replicates. Every treatment has its own display checkbox, name,
@@ -35,14 +35,14 @@ color, well editor, and remove button.*
 
 ### Compare normalized curves over time
 
-![Normalized ROS treatment curves with SD uncertainty bands](docs/images/ROS_example3.png)
+<kbd><img src="docs/images/ROS_example3.png" alt="Normalized ROS treatment curves with SD uncertainty bands"></kbd>
 
 *Treatment means are plotted on a clean minute grid. The example shows SD
 uncertainty bands and the repeating black, blue, and green treatment colors.*
 
 ### Compare cumulative signal
 
-![Cumulative ROS signal bar chart with SD error bars](docs/images/ROS_example4.png)
+<kbd><img src="docs/images/ROS_example4.png" alt="Cumulative ROS signal bar chart with SD error bars"></kbd>
 
 *Each technical replicate is summed independently over the selected minute
 range before the treatment mean and SD or SEM are calculated.*
