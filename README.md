@@ -98,6 +98,26 @@ If PowerShell blocks local scripts, use:
 powershell -ExecutionPolicy Bypass -File .\launch_ros_gui.ps1
 ```
 
+## macOS
+
+The application works on both Intel and Apple Silicon Macs with Python 3.10
+or newer. The PowerShell launcher is Windows-only, so start the application
+directly with Python on macOS:
+
+```bash
+git clone https://github.com/steinbrennerlab/ros-plate-curve-studio.git
+cd ros-plate-curve-studio
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python app.py
+```
+
+Open <http://127.0.0.1:8050> in a browser. The Excel importer, interactive
+plate controls, plots, SVG downloads, CSV exports, and archival script work
+the same way as on Windows.
+
 ## Git Bash and WSL
 
 From Git Bash, activate a Windows virtual environment and launch the app with:
