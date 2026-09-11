@@ -275,6 +275,20 @@ input:focus { outline: 2px solid rgba(37, 99, 235, .22); border-color: var(--blu
 .plot-status { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .graph-export-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .export-status { color: var(--danger); font-size: 11px; }
+.analysis-warnings {
+  margin: 10px 0;
+  padding: 12px 15px;
+  border: 1px solid #e6bd65;
+  border-radius: 8px;
+  background: #fffbeb;
+  color: #78350f;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.analysis-warnings:empty { display: none; }
+.analysis-warnings ul { margin: 6px 0 0; padding-left: 20px; }
+.analysis-warnings li + li { margin-top: 4px; }
 
 .cumulative-panel {
   margin: 4px 0 18px;

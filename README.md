@@ -238,9 +238,19 @@ panel. For each treatment, the application:
 2. calculates the mean of those replicate sums; and
 3. calculates SD and SEM between the replicate sums.
 
+A replicate must have a valid value at every normalized point in its comparison
+window to contribute to the cumulative statistics. Incomplete replicates are
+excluded and listed in a warning; missing values are never counted as zero.
+
 Choose SD, SEM, or no error bars. The calculation uses the normalized minute
 interval selected for the line graph. For example, a range of 5-10 minutes on a
 1-minute grid sums six points: 5, 6, 7, 8, 9, and 10.
+
+These are point sums, rather than time-integrated area under the curve (AUC).
+Changing the minute interval changes the total. Use the same grid spacing and
+time window when comparing treatments. Warnings identify requested ranges that
+extend beyond a recording and bars calculated from unequal windows or point
+counts. Choose a range covered by every selected block for a fair comparison.
 
 ## Time normalization
 
@@ -252,17 +262,27 @@ each well onto a common grid:
 0, interval, 2 * interval, 3 * interval, ... minutes
 ```
 
-If the observed sampling cadence is within 25% of the requested interval,
-cycle positions define the nominal schedule. For example, 60 readings at about
-59.3-second intervals become 0-59 minutes.
+Cycle positions define the nominal schedule only when **every** sampling
+interval is within 25% of the requested interval and the total duration differs
+from that schedule by at most one requested interval. For example, 60 readings
+at about 59.3-second intervals become 0-59 minutes. Pauses and dropped cycles
+retain their actual elapsed duration instead of shortening the time axis.
 
 Otherwise, a final reading within 25% of the nearest nominal endpoint includes
 that endpoint. A 39.82-minute run therefore becomes 0-40 minutes. For this
-small endpoint difference, the final observed value is held rather than a noisy
-slope being extrapolated.
+small endpoint difference, the final observed value is held. The same hold
+applies to the bounded drift of a consistent nominal schedule. A hold is allowed
+only when the well has at least two valid readings and was measured at the end
+of the block; it never fills trailing missing measurements.
+
+Interpolation uses adjacent valid readings. Missing measurements and gaps longer
+than 1.5 times the median observed sampling interval remain blank. A single
+reading contributes only if its timestamp matches a grid point. Duplicate
+timestamps use the first reading in workbook order and trigger a warning.
 
 Technical-replicate means, SD, and SEM are calculated after every well has
-been placed on the common time grid.
+been placed on the common time grid. Replicate counts reflect the valid values
+at each point; points with no valid replicates have missing summary statistics.
 
 ## Downloads and archival output
 
@@ -292,6 +312,12 @@ It writes:
 - `ros_cumulative_bar.png`
 
 Both images are saved at 300 DPI.
+
+The script embeds the same parser, normalization, and replicate statistics code
+used by the application, including all supported time formats and missing-data
+rules. It prints data and coverage warnings to the terminal. Download a new
+archival script after updating the application to include these fixes; previously
+downloaded scripts retain their original code.
 
 ## Troubleshooting
 

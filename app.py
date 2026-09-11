@@ -21,7 +21,10 @@ import plotly.graph_objects as go
 from dash import ALL, Dash, Input, Output, State, ctx, dcc, html, no_update
 
 from archive_generator import generate_archival_script
-from ros_parser import aggregate_group, load_workbooks, parse_upload, plate_wells
+from ros_parser import (
+    aggregate_group, analysis_warnings, cumulative_group as _cumulative_group,
+    load_workbooks, parse_upload, plate_wells,
+)
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -177,7 +180,7 @@ def _safe_interval(value: Any) -> float:
         value = float(value)
     except (TypeError, ValueError):
         return 1.0
-    return max(1.0, value)
+    return max(1.0, value) if math.isfinite(value) else 1.0
 
 
 def _safe_minute_range(start: Any, end: Any) -> tuple[float, float]:
@@ -268,6 +271,12 @@ def _empty_figure(message: str) -> go.Figure:
         yaxis={"visible": False},
     )
     return figure
+
+
+def _warning_list(messages: Sequence[str]) -> list[Any]:
+    if not messages:
+        return []
+    return [html.Strong("Data warnings"), html.Ul([html.Li(message) for message in messages])]
 
 
 def _build_figure(
@@ -453,47 +462,6 @@ def _processed_rows(
     return rows
 
 
-def _cumulative_group(
-    dataset: Mapping[str, Any],
-    wells: Sequence[str],
-    interval_minutes: float,
-    start_minute: float,
-    end_minute: float,
-) -> dict[str, Any] | None:
-    """Sum each interpolated replicate independently over an inclusive range."""
-
-    result = aggregate_group(dataset, wells, interval_minutes)
-    if not result:
-        return None
-    start, end = sorted((float(start_minute), float(end_minute)))
-    times = np.asarray(result["time_minutes"], dtype=float)
-    mask = (times >= start) & (times <= end)
-    if not mask.any():
-        return None
-    curves = np.asarray(result["curves"], dtype=float)
-    replicate_sums = np.nansum(curves[:, mask], axis=1)
-    valid = np.isfinite(replicate_sums)
-    replicate_sums = replicate_sums[valid]
-    wells_used = [well for well, keep in zip(result["wells"], valid) if keep]
-    if replicate_sums.size == 0:
-        return None
-    mean = float(np.mean(replicate_sums))
-    sd = float(np.std(replicate_sums, ddof=1)) if replicate_sums.size > 1 else 0.0
-    sem = sd / math.sqrt(replicate_sums.size)
-    selected_times = times[mask]
-    return {
-        "mean": mean,
-        "sd": sd,
-        "sem": sem,
-        "n": int(replicate_sums.size),
-        "wells": wells_used,
-        "replicate_sums": replicate_sums.tolist(),
-        "first_minute": float(selected_times[0]),
-        "last_minute": float(selected_times[-1]),
-        "point_count": int(mask.sum()),
-    }
-
-
 def _build_cumulative_figure(
     datasets: Sequence[Mapping[str, Any]],
     selected_ids: Sequence[str] | None,
@@ -547,7 +515,7 @@ def _build_cumulative_figure(
                 ]
             )
     if not means:
-        return _empty_figure("The selected minute range does not overlap the grouped data."), 0
+        return _empty_figure("No complete replicate curves in the selected minute range. Check data warnings."), 0
 
     figure = go.Figure(
         go.Bar(
@@ -1026,6 +994,7 @@ def make_layout() -> html.Div:
                                 ],
                                 className="plot-toolbar",
                             ),
+                            html.Div(id="plot-warnings", className="analysis-warnings", role="status"),
                             dcc.Graph(
                                 id="ros-graph",
                                 figure=_empty_figure("Create a replicate group to begin."),
@@ -1041,7 +1010,7 @@ def make_layout() -> html.Div:
                                         [
                                             html.Strong("Time normalization"),
                                             html.Span(
-                                                "Curves are linearly interpolated to exact whole-minute points. A near-nominal sampling cadence or endpoint is snapped to the clean schedule."
+                                                "Curves are interpolated between adjacent valid readings. Missing readings and long timing gaps remain blank. Only a consistent cadence with small total drift is snapped to the nominal schedule."
                                             ),
                                         ],
                                         className="method-note",
@@ -1070,7 +1039,7 @@ def make_layout() -> html.Div:
                                                 [
                                                     html.H2("Cumulative signal comparison"),
                                                     html.P(
-                                                        "Each technical replicate is summed independently over the inclusive minute range, then treatment means and SD/SEM are calculated."
+                                                        "Each complete technical replicate is summed over the inclusive minute range, then treatment means and SD/SEM are calculated. These are point sums: changing the minute interval changes totals. Compare groups over the same time window and grid spacing."
                                                     ),
                                                 ]
                                             ),
@@ -1112,6 +1081,7 @@ def make_layout() -> html.Div:
                                         ],
                                         className="cumulative-heading",
                                     ),
+                                    html.Div(id="cumulative-warnings", className="analysis-warnings", role="status"),
                                     dcc.Graph(
                                         id="cumulative-graph",
                                         figure=_empty_figure("Create replicate groups to compare cumulative signal."),
@@ -1626,6 +1596,7 @@ def update_group_cards(
 @app.callback(
     Output("ros-graph", "figure"),
     Output("plot-status", "children"),
+    Output("plot-warnings", "children"),
     Input("datasets-store", "data"),
     Input("selected-datasets", "value"),
     Input("groups-store", "data"),
@@ -1654,15 +1625,19 @@ def update_plot(datasets, selected_ids, groups, interval, error_band, plot_optio
         y_min,
         y_max,
     )
+    warnings = _warning_list(analysis_warnings(
+        datasets or [], selected_ids or [], groups or [], interval,
+    ))
     if traces:
         range_note = " · custom Y range" if _safe_y_axis_range(y_min, y_max, "log" in options) else ""
-        return figure, f"{traces} mean curve(s) · {points} normalized time points{range_note}"
-    return figure, "Waiting for a plottable replicate group."
+        return figure, f"{traces} mean curve(s) · {points} normalized time points{range_note}", warnings
+    return figure, "Waiting for a plottable replicate group.", warnings
 
 
 @app.callback(
     Output("cumulative-graph", "figure"),
     Output("cumulative-status", "children"),
+    Output("cumulative-warnings", "children"),
     Input("datasets-store", "data"),
     Input("selected-datasets", "value"),
     Input("groups-store", "data"),
@@ -1683,9 +1658,12 @@ def update_cumulative_plot(datasets, selected_ids, groups, interval, start, end,
         end,
         error_stat or "sd",
     )
+    warnings = _warning_list(analysis_warnings(
+        datasets or [], selected_ids or [], groups or [], interval, (start, end),
+    ))
     if bars:
-        return figure, f"{bars} treatment bar(s) · inclusive range {start:g}–{end:g} min · {interval:g}-min grid"
-    return figure, "Waiting for a plottable treatment group and minute range."
+        return figure, f"{bars} treatment bar(s) · inclusive range {start:g}–{end:g} min · {interval:g}-min grid", warnings
+    return figure, "Waiting for complete replicate data in the selected minute range.", warnings
 
 
 @app.callback(

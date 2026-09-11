@@ -201,6 +201,13 @@ def parse_workbook(source: str | Path | bytes | bytearray | io.BytesIO, source_n
                 time_unit = match.group(1) if match else "s"
                 data_rows: list[Sequence[Any]] = []
                 for row in rows[header_index + 1 :]:
+                    # A new header terminates this block even without a blank
+                    # separator (including a following transposed block).
+                    labels = [str(value).strip() if value is not None else "" for value in row]
+                    if any(TIME_RE.match(label) for label in labels):
+                        break
+                    if labels and labels[0].lower().startswith("cycle"):
+                        break
                     time_value = row[time_column] if time_column < len(row) else None
                     well_values = [row[index] if index < len(row) else None for index in well_columns.values()]
                     if time_value in (None, "") and not any(_is_number(value) for value in well_values):
@@ -355,15 +362,16 @@ def load_workbooks(paths: Iterable[str | Path]) -> tuple[list[dict[str, Any]], l
 def uniform_time_grid(time_seconds: Sequence[float], interval_minutes: float = 1.0) -> np.ndarray:
     """Create an even elapsed-minute grid, snapping a near-nominal schedule.
 
-    If the observed sampling cadence is within 25% of the requested interval,
-    cycle positions define the nominal schedule. Otherwise, a final observation
+    If every sampling interval is within 25% of the requested interval and the
+    total duration differs by at most one interval, cycle positions define the
+    nominal schedule. Otherwise, a final observation
     within one quarter interval of the nearest grid point includes that endpoint.
     These rules turn a 60-cycle, ~59.3-second cadence into 0..59 minutes and a
     39.82-minute run into 0..40 minutes without stretching unrelated cadences.
     """
 
-    if interval_minutes <= 0:
-        raise ValueError("interval_minutes must be greater than zero")
+    if not math.isfinite(interval_minutes) or interval_minutes <= 0:
+        raise ValueError("interval_minutes must be finite and greater than zero")
     times = np.asarray(time_seconds, dtype=float)
     times = times[np.isfinite(times)]
     if times.size == 0:
@@ -372,9 +380,13 @@ def uniform_time_grid(time_seconds: Sequence[float], interval_minutes: float = 1
     maximum = float(np.nanmax(elapsed_minutes))
     unique_times = np.unique(np.sort(elapsed_minutes))
     deltas = np.diff(unique_times)
-    median_delta = float(np.nanmedian(deltas)) if deltas.size else float("nan")
-    if deltas.size and abs(median_delta - interval_minutes) <= interval_minutes * 0.25:
-        endpoint = (unique_times.size - 1) * interval_minutes
+    nominal_endpoint = (unique_times.size - 1) * interval_minutes
+    if (
+        deltas.size
+        and np.all(np.abs(deltas - interval_minutes) <= interval_minutes * 0.25)
+        and abs(nominal_endpoint - maximum) <= interval_minutes
+    ):
+        endpoint = nominal_endpoint
     else:
         nearest = round(maximum / interval_minutes) * interval_minutes
         if abs(nearest - maximum) <= interval_minutes * 0.25:
@@ -389,27 +401,43 @@ def interpolate_curve(
     time_seconds: Sequence[float],
     values: Sequence[float | None],
     target_minutes: Sequence[float],
+    *,
+    endpoint_tolerance_minutes: float = 0.0,
 ) -> np.ndarray:
-    """Linearly interpolate a curve to an elapsed-minute target grid."""
+    """Interpolate adjacent readings, preserving missing values and long gaps.
+
+    Gaps longer than 1.5 times the median sampling interval remain missing.
+    Duplicate timestamps use the first reading in workbook order. A final
+    endpoint hold is allowed only for a well measured at the block's end, with
+    at least two valid readings, and within the explicitly supplied tolerance.
+    """
 
     times = np.asarray(time_seconds, dtype=float) / 60.0
     curve = np.asarray([np.nan if value is None else value for value in values], dtype=float)
     target = np.asarray(target_minutes, dtype=float)
-    valid = np.isfinite(times) & np.isfinite(curve)
-    if valid.sum() == 0:
+    valid = np.isfinite(times)
+    if not valid.any():
         return np.full(target.shape, np.nan)
     times = times[valid]
     curve = curve[valid]
-    order = np.argsort(times)
+    times -= np.min(times)
+    order = np.argsort(times, kind="stable")
     times = times[order]
     curve = curve[order]
     unique_times, unique_indices = np.unique(times, return_index=True)
     curve = curve[unique_indices]
-    if unique_times.size == 1:
-        return np.full(target.shape, curve[0])
-    # np.interp holds the nearest measured endpoint when the nominal schedule is
-    # only slightly beyond the final recorded timestamp.
-    return np.interp(target, unique_times, curve)
+    interpolated = np.interp(target, unique_times, curve, left=np.nan, right=np.nan)
+    deltas = np.diff(unique_times)
+    if deltas.size:
+        for index in np.flatnonzero(deltas > 1.5 * np.median(deltas)):
+            gap = (target > unique_times[index]) & (target < unique_times[index + 1])
+            interpolated[gap] = np.nan
+    if np.isfinite(curve[-1]) and np.isfinite(curve).sum() >= 2:
+        endpoint = (target > unique_times[-1]) & (
+            target <= unique_times[-1] + endpoint_tolerance_minutes + 1e-9
+        )
+        interpolated[endpoint] = curve[-1]
+    return interpolated
 
 
 def aggregate_group(
@@ -423,20 +451,28 @@ def aggregate_group(
     if not selected:
         return None
     grid = uniform_time_grid(dataset["time_seconds"], interval_minutes)
+    if not grid.size:
+        return None
+    times = np.asarray(dataset["time_seconds"], dtype=float)
+    finite_times = times[np.isfinite(times)]
+    extension = max(0.0, grid[-1] - (finite_times.max() - finite_times.min()) / 60.0)
     curves = np.vstack(
-        [interpolate_curve(dataset["time_seconds"], dataset["values"][well], grid) for well in selected]
+        [interpolate_curve(dataset["time_seconds"], dataset["values"][well], grid,
+                           endpoint_tolerance_minutes=extension) for well in selected]
     )
     valid_wells = [well for well, curve in zip(selected, curves) if np.isfinite(curve).any()]
     curves = np.asarray([curve for curve in curves if np.isfinite(curve).any()])
     if curves.size == 0:
         return None
     counts = np.sum(np.isfinite(curves), axis=0)
-    mean = np.nanmean(curves, axis=0)
-    sd = np.zeros_like(mean)
+    mean = np.divide(np.nansum(curves, axis=0), counts,
+                     out=np.full(grid.shape, np.nan), where=counts > 0)
+    sd = np.full_like(mean, np.nan)
+    sd[counts == 1] = 0.0
     multi = counts > 1
     if np.any(multi):
         sd[multi] = np.nanstd(curves[:, multi], axis=0, ddof=1)
-    sem = np.divide(sd, np.sqrt(counts), out=np.zeros_like(sd), where=counts > 0)
+    sem = np.divide(sd, np.sqrt(counts), out=np.full_like(sd, np.nan), where=counts > 0)
     return {
         "time_minutes": grid.tolist(),
         "wells": valid_wells,
@@ -446,3 +482,98 @@ def aggregate_group(
         "sem": sem.tolist(),
         "n": counts.astype(int).tolist(),
     }
+
+
+def cumulative_group(
+    dataset: Mapping[str, Any],
+    wells: Sequence[str],
+    interval_minutes: float,
+    start_minute: float,
+    end_minute: float,
+) -> dict[str, Any] | None:
+    """Sum only replicates with every normalized point in the selected window."""
+
+    result = aggregate_group(dataset, wells, interval_minutes)
+    if not result:
+        return None
+    start, end = sorted((float(start_minute), float(end_minute)))
+    times = np.asarray(result["time_minutes"], dtype=float)
+    mask = (times >= start) & (times <= end)
+    if not mask.any():
+        return None
+    curves = np.asarray(result["curves"], dtype=float)[:, mask]
+    complete = np.isfinite(curves).all(axis=1)
+    replicate_sums = np.sum(curves[complete], axis=1)
+    if not replicate_sums.size:
+        return None
+    sd = float(np.std(replicate_sums, ddof=1)) if replicate_sums.size > 1 else 0.0
+    return {
+        "mean": float(np.mean(replicate_sums)),
+        "sd": sd,
+        "sem": sd / math.sqrt(replicate_sums.size),
+        "n": int(replicate_sums.size),
+        "wells": [well for well, keep in zip(result["wells"], complete) if keep],
+        "replicate_sums": replicate_sums.tolist(),
+        "first_minute": float(times[mask][0]),
+        "last_minute": float(times[mask][-1]),
+        "point_count": int(mask.sum()),
+    }
+
+
+def analysis_warnings(
+    datasets: Sequence[Mapping[str, Any]],
+    selected_ids: Sequence[str],
+    groups: Sequence[Mapping[str, Any]],
+    interval_minutes: float,
+    cumulative_range: tuple[float, float] | None = None,
+) -> list[str]:
+    """Explain missing data, timing issues, and unequal comparison windows."""
+
+    messages: list[str] = []
+    windows: set[tuple[float, float, int]] = set()
+    for dataset in datasets:
+        dataset_id = dataset.get("dataset_id")
+        if dataset_id not in selected_ids:
+            continue
+        applicable = [group for group in groups if group.get("visible", True) and (
+            not group.get("dataset_ids") or dataset_id in group["dataset_ids"]
+        )]
+        if not applicable:
+            continue
+        label = dataset.get("display_name", dataset.get("source_name", "Data block"))
+        times = np.asarray(dataset["time_seconds"], dtype=float)
+        times = times[np.isfinite(times)]
+        unique = np.unique(times)
+        deltas = np.diff(unique)
+        if unique.size < times.size:
+            messages.append(f"{label}: duplicate timestamps; the first reading at each time is used.")
+        if deltas.size and np.any(deltas > 1.5 * np.median(deltas)):
+            messages.append(f"{label}: a timing gap was detected. Elapsed duration is preserved; curves are not interpolated across the gap.")
+        wells = list(dict.fromkeys(well for group in applicable for well in group.get("wells", [])))
+        missing = [well for well in wells if well not in dataset.get("values", {}) or any(
+            not _is_number(value) for value in dataset["values"][well]
+        )]
+        if missing:
+            messages.append(f"{label}: missing readings in {', '.join(missing)}. Missing regions remain blank; replicate counts may vary by time.")
+        if cumulative_range is None:
+            continue
+        start, end = sorted(cumulative_range)
+        grid = uniform_time_grid(dataset["time_seconds"], interval_minutes)
+        mask = (grid >= start) & (grid <= end)
+        if not mask.any():
+            messages.append(f"{label}: no normalized points in {start:g}-{end:g} min; omitted from cumulative comparison.")
+            continue
+        window = (float(grid[mask][0]), float(grid[mask][-1]), int(mask.sum()))
+        if start < grid[0] - 1e-9 or end > grid[-1] + 1e-9:
+            messages.append(f"{label}: requested {start:g}-{end:g} min; available comparison covers {window[0]:g}-{window[1]:g} min ({window[2]} points). Choose a shared range for comparisons.")
+        for group in applicable:
+            summary = cumulative_group(dataset, group.get("wells", []), interval_minutes, start, end)
+            included = set(summary["wells"]) if summary else set()
+            excluded = [well for well in dict.fromkeys(group.get("wells", [])) if well not in included]
+            if excluded:
+                messages.append(f"{label} / {group.get('label', 'Treatment')}: excluded {', '.join(excluded)} from cumulative sums because readings are missing in the comparison window.")
+            if summary:
+                windows.add(window)
+    if len(windows) > 1:
+        messages.append("Unequal cumulative coverage: displayed bars use different time windows or point counts. Select a range covered by every data block before comparing totals.")
+    return messages
